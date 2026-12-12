@@ -1,0 +1,492 @@
+From e38ecb3e10f82070af1bb747b2b74ea4ddcb7adb Mon Sep 17 00:00:00 2001
+From: FastEvo DR port <noreply@anthropic.com>
+Date: Sat, 12 Dec 2026 09:16:33 -0800
+Subject: [PATCH] DR on FastEvo: ridge surrogate, fresh restarts, archive +
+ final pick, held-out tracking, time budget
+
+All new flags default off; with them off, results are identical to fastevo (checked on a CPU smoke test).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_0154yg6Qh2Pz8LmtN514y6vf
+---
+ evo_drop_search.py  | 188 +++++++++++++++++++++++++++++++++++++++++---
+ src/dr_surrogate.py | 116 +++++++++++++++++++++++++++
+ 2 files changed, 293 insertions(+), 11 deletions(-)
+ create mode 100644 src/dr_surrogate.py
+
+diff --git a/evo_drop_search.py b/evo_drop_search.py
+index 4e47fdc..8dd6f5d 100644
+--- a/evo_drop_search.py
++++ b/evo_drop_search.py
+@@ -3,6 +3,7 @@ import random
+ import os
+ import copy
+ import json
++from src.dr_surrogate import OnlineSurrogate, spearman
+ import math
+ import time
+ import numpy as np
+@@ -57,6 +58,9 @@ SEARCH_STATS = {
+     "halving_dropped": 0,
+     "halving_cuts": 0,
+ }
++# DR port: scores of the last selection call, read by the surrogate (fit = full list; halve = all offspring's
++# running KL on the shared first documents at the halving cut, before any offspring is dropped)
++LAST_SCORES = {"fit": None, "halve": None}
+ 
+ 
+ def get_layer_drop_config(removed_state) -> List[str]:
+@@ -187,6 +191,7 @@ def halve(active, doc_kl, tokens, halving, halved):
+     keep, min_tokens = halving
+     if sum(tokens) < max(min_tokens, 1):
+         return active, False
++    LAST_SCORES["halve"] = {i: weighted_kl(doc_kl[i], tokens) for i in active}
+     if len(active) > keep:
+         ranked = sorted(active, key=lambda i: weighted_kl(doc_kl[i], tokens))
+         SEARCH_STATS["halving_dropped"] += len(active) - keep
+@@ -343,6 +348,7 @@ def fixed_token_selection(
+             SEARCH_STATS["race_early_stops"] += 1
+     for i in active:  # survivors of the race / halving (or all offspring) have scored every document
+         fitnesses[i] = weighted_kl(doc_kl[i], tokens)
++    LAST_SCORES["fit"] = list(fitnesses)
+     best_ids = np.argsort(fitnesses)[:num_survive]
+     return [candidates[i] for i in best_ids], [fitnesses[i] for i in best_ids]
+ 
+@@ -380,6 +386,7 @@ def selection(
+             model, layers, candidates, candidates.index(reference), calibration_minibatch,
+             target_logits_minibatch, prefix_cache, drop_two_consecutive, *race,
+         )
++        LAST_SCORES["fit"] = list(fitnesses)
+         best_ids = np.argsort(fitnesses)[:num_survive]
+         return [candidates[i] for i in best_ids], [fitnesses[i] for i in best_ids]
+     if halving is not None and prefix_cache is not None and reference is not None and reference not in candidates:
+@@ -389,6 +396,7 @@ def selection(
+             model, layers, candidates, calibration_minibatch, target_logits_minibatch, prefix_cache, reference,
+             drop_two_consecutive, halving,
+         )
++        LAST_SCORES["fit"] = list(fitnesses)
+         best_ids = np.argsort(fitnesses)[:num_survive]
+         return [candidates[i] for i in best_ids], [fitnesses[i] for i in best_ids]
+     if prefix_cache is not None and reference is not None:
+@@ -432,6 +440,7 @@ def selection(
+             SEARCH_STATS["candidate_evals"] += 1
+             SEARCH_STATS["block_token_forwards"] += tokens_used * num_layers
+     # Keep only best
++    LAST_SCORES["fit"] = list(fitnesses)
+     best_ids = np.argsort(fitnesses)[:num_survive]
+     if detail_log is not None and prefix_cache is not None and reference is not None:
+         detail_log(
+@@ -607,6 +616,28 @@ def parse_args():
+         help="Write one JSON record per generation (search time, tokens forwarded, fitness, eval ppl, parent).",
+     )
+ 
++    # ---- DR port (Route 1/2 of the FastEvo-DR project): all off by default, so FastEvo runs are unchanged
++    dr = parser.add_argument_group("DR: surrogate, restarts, archive, held-out tracking, time budget")
++    dr.add_argument("--time_budget_min", type=float, default=None,
++                    help="Stop when search time (excluding test-set and held-out evaluation) reaches this many minutes.")
++    dr.add_argument("--heldout_tokens", type=int, default=0,
++                    help="Tokens of unseen FineWeb-Edu (train=False) for held-out KL of the parent (0 = off).")
++    dr.add_argument("--heldout_every", type=int, default=10, help="Held-out KL every N generations (not in search time).")
++    dr.add_argument("--surrogate", action="store_true",
++                    help="Generate --surrogate_pool offspring; a ridge surrogate on the drop mask keeps --offspring of them.")
++    dr.add_argument("--surrogate_pool", type=int, default=128)
++    dr.add_argument("--surrogate_explore", type=float, default=0.15,
++                    help="Fraction of evaluated offspring drawn at random from the surrogate-rejected pool.")
++    dr.add_argument("--surrogate_alpha", type=float, default=1.0)
++    dr.add_argument("--surrogate_min_samples", type=int, default=64)
++    dr.add_argument("--archive_every", type=int, default=0,
++                    help="Every N generations, score the parent on a FIXED calibration slice and keep it for the final pick.")
++    dr.add_argument("--restart_patience", type=int, default=0,
++                    help="Fresh restart when the fixed-slice score has not improved for this many generations (needs --archive_every).")
++    dr.add_argument("--progress_tokens", type=int, default=16384, help="Size of the fixed calibration slice.")
++    dr.add_argument("--final_top", type=int, default=5,
++                    help="Best archive entries (by fixed-slice score) compared with the parent on the full calibration set at the end.")
++
+     args = parser.parse_args()
+     return args
+ 
+@@ -689,6 +720,14 @@ def main():
+             with torch.no_grad():
+                 target_logits.append(model(calibration_data[i].to(device)).logits.cpu())
+ 
++    heldout_data, heldout_targets = None, None
++    if args.heldout_tokens > 0:
++        heldout_data = get_data(args.calibration_data, args.heldout_tokens, args.calibration_sequence_length, tokenizer, train=False)
++        heldout_targets = []
++        for x in heldout_data:
++            with torch.no_grad():
++                heldout_targets.append(model(x.to(device)).logits.cpu())
++
+     layers = get_layers(model)
+     blocks_to_remove = int(args.sparsity * len(layers))
+     print(f"Removing {blocks_to_remove} blocks")
+@@ -711,6 +750,39 @@ def main():
+         FAST_TRANSFER["enabled"] = True
+         target_logits = [t.pin_memory() for t in target_logits]
+ 
++    if args.fast_eval and heldout_targets is not None:
++        heldout_targets = [t.pin_memory() for t in heldout_targets]
++
++    # DR: fixed calibration slice for progress checks (same tokens every time -> no minibatch noise)
++    _rng = random.Random(1234)
++    progress_data, progress_targets, _used = [], [], 0
++    for i in _rng.sample(range(len(calibration_data)), len(calibration_data)):
++        if _used >= args.progress_tokens:
++            break
++        x = calibration_data[i][:, : args.progress_tokens - _used]
++        progress_data.append(x)
++        progress_targets.append(target_logits[i][:, : x.shape[1]])
++        _used += x.shape[1]
++
++    def kl_of(cfg, data, targets):
++        load_states(model, layers, cfg, args.drop_two_consecutive)
++        with torch.no_grad():
++            return compute_kl_div(model, data, targets)
++
++    if args.restart_patience > 0:
++        assert args.archive_every > 0, "--restart_patience needs --archive_every (stall is judged on the fixed slice)"
++    assert args.fitness_fn == "kl" or not (args.surrogate or args.archive_every), "DR options need --fitness_fn kl"
++    surrogate = OnlineSurrogate(alpha=args.surrogate_alpha, min_samples=args.surrogate_min_samples)
++    DR = {"archive": [], "archive_scores": {}, "restarts": [], "progress_time": 0.0, "heldout_time": 0.0,
++          "ep_best": float("inf"), "ep_best_gen": 0, "spearman": [], "surrogate_time": 0.0}
++
++    def add_surrogate_data(cands):
++        """Stage-1 / initial scores of the call that just ran (halving: shared-token scores at the cut)."""
++        sc = LAST_SCORES["halve"] if LAST_SCORES["halve"] is not None else \
++            {i: f for i, f in enumerate(LAST_SCORES["fit"] or []) if f is not None and math.isfinite(f)}
++        surrogate.add_batch([cands[i] for i in sc], [sc[i] for i in sc])
++        return sc
++
+     torch.cuda.synchronize()
+     setup_time = time.perf_counter() - t_setup  # one-time cost: target logits (+ pinning)
+     write_record({"event": "setup", "target_logits_time_s": setup_time, "args": vars(args)})
+@@ -752,11 +824,9 @@ def main():
+     t_search_start = time.perf_counter()
+     eval_time = 0.0
+ 
+-    initial_population_candidates = (
+-        []
+-    )  # store initially generated search points (only take fittest for first population)
+-
+-    while len(initial_population_candidates) < args.initially_generated:
++    def random_initial_candidates():
++      cands = []
++      while len(cands) < args.initially_generated:
+         removed_state = {"attn": [False] * total_blocks, "mlp": [False] * total_blocks}
+ 
+         attn_legal_ind = [i for i in range(total_blocks) if legal_mask["attn"][i]]
+@@ -772,13 +842,16 @@ def main():
+         if args.drop_entire_block:
+             removed_state["mlp"] = copy.deepcopy(removed_state["attn"])
+ 
+-        if removed_state in initial_population_candidates:  # avoid duplicates
++        if removed_state in cands:  # avoid duplicates
+             continue
+         if not is_valid_state(removed_state, legal_mask):
+             continue
+ 
+-        initial_population_candidates.append(removed_state)
++        cands.append(removed_state)
++      return cands
+ 
++    initial_population_candidates = random_initial_candidates()
++    LAST_SCORES["fit"], LAST_SCORES["halve"] = None, None
+     population, train_fitnesses = selection(
+         model=model,
+         layers=layers,
+@@ -791,8 +864,10 @@ def main():
+         fitness_fn=args.fitness_fn,
+         target_logits=target_logits,
+     )
++    add_surrogate_data(initial_population_candidates)
+ 
+     log_dict = {}
++    gens_done = 0
+ 
+     for gen_id in range(args.generations):
+         print(f"Generation {gen_id + 1}/{args.generations}")
+@@ -803,7 +878,7 @@ def main():
+ 
+         load_states(model, layers, population[0], args.drop_two_consecutive)
+         log_dict = {"train_fitness": train_fitnesses[0]}
+-        search_time = time.perf_counter() - t_search_start - eval_time
++        search_time = time.perf_counter() - t_search_start - eval_time - DR["heldout_time"]
+         # Evaluate current search point
+         if gen_id % args.eval_every == 0 and not args.no_eval:
+             t_eval = time.perf_counter()
+@@ -836,9 +911,10 @@ def main():
+             wandb.log(log_dict)
+ 
+         offspring_list = []
++        pool_size = max(args.surrogate_pool, args.offspring) if args.surrogate else args.offspring
+ 
+         # Generate offspring by Mutation
+-        while len(offspring_list) < args.offspring:
++        while len(offspring_list) < pool_size:
+             offspring = copy.deepcopy(random.choice(population))
+ 
+             # Mutation
+@@ -874,6 +950,13 @@ def main():
+ 
+             offspring_list.append(offspring)
+ 
++        sur_preds = None
++        if args.surrogate:  # DR: surrogate keeps args.offspring of the pool (refit every generation)
++            t_s = time.perf_counter()
++            surrogate.fit()
++            offspring_list, _flags, sur_preds, _info = surrogate.screen(offspring_list, args.offspring, args.surrogate_explore)
++            DR["surrogate_time"] += time.perf_counter() - t_s
++
+         # Selection in multiple steps
+         reference = population[0]  # current parent: the configuration whose block inputs get cached
+         for num_survive, num_tokens in zip(args.survivors_per_selection, args.tokens_per_selection):
+@@ -894,6 +977,8 @@ def main():
+                 if gen_id % args.refresh_every == 0:  # resample this stage's fixed minibatch
+                     stage_cache.refresh(calibration_data, target_logits, num_tokens, args.fitness_fn)
+                     SEARCH_STATS["refresh_resamples"] += 1
++            stage1_cands = list(offspring_list)
++            LAST_SCORES["fit"], LAST_SCORES["halve"] = None, None
+             offspring_list, train_fitnesses = selection(
+                 model=model,
+                 layers=layers,
+@@ -916,6 +1001,11 @@ def main():
+                     else None
+                 ),
+             )
++            if stage_idx == 0 and args.surrogate:  # DR: learn from stage 1 (all offspring on shared tokens)
++                sc = add_surrogate_data(stage1_cands)
++                if sur_preds is not None and len(sc) >= 3:
++                    ids = [i for i in sc if i < len(sur_preds)]
++                    DR["spearman"].append(spearman([sur_preds[i] for i in ids], [sc[i] for i in ids]))
+             stage_times.append(stage)
+             STAGE_STATS[f"{stage}_time_s"] = STAGE_STATS.get(f"{stage}_time_s", 0.0) + time.perf_counter() - t_stage
+             STAGE_STATS[f"{stage}_blocks_skipped"] = (
+@@ -928,6 +1018,43 @@ def main():
+             )
+ 
+         population = offspring_list
++        gens_done = gen_id + 1
++
++        # ---- DR: held-out tracking (excluded from search time)
++        if heldout_data is not None and (gens_done % args.heldout_every == 0 or gen_id == 0):
++            t_h = time.perf_counter()
++            hk = kl_of(population[0], heldout_data, heldout_targets)
++            DR["heldout_time"] += time.perf_counter() - t_h
++            write_record({"event": "heldout", "gen": gens_done, "heldout_kl": hk,
++                          "search_time_s": time.perf_counter() - t_search_start - eval_time - DR["heldout_time"]})
++            print(f"[heldout] gen {gens_done}: {hk:.4f}")
++        # ---- DR: archive on the fixed slice, stall detection, fresh restart
++        checked = False
++        if args.archive_every > 0 and gens_done % args.archive_every == 0:
++            t_p = time.perf_counter()
++            score = kl_of(population[0], progress_data, progress_targets)
++            DR["progress_time"] += time.perf_counter() - t_p
++            checked = True
++            key = str(population[0])
++            if key not in DR["archive_scores"]:
++                DR["archive"].append(copy.deepcopy(population[0]))
++            DR["archive_scores"][key] = score
++            if score < DR["ep_best"] * (1 - 1e-4):
++                DR["ep_best"], DR["ep_best_gen"] = score, gens_done
++        if args.restart_patience > 0 and checked and gens_done - DR["ep_best_gen"] >= args.restart_patience:
++            LAST_SCORES["fit"], LAST_SCORES["halve"] = None, None
++            fresh = random_initial_candidates()
++            population, train_fitnesses = selection(
++                model=model, layers=layers, candidates=fresh, num_survive=args.population_size,
++                calibration_data=calibration_data, invert_fitness=args.invert_fitness,
++                drop_two_consecutive=args.drop_two_consecutive, num_tokens=args.initial_tokens,
++                fitness_fn=args.fitness_fn, target_logits=target_logits,
++            )
++            if args.surrogate:
++                add_surrogate_data(fresh)
++            DR["restarts"].append(gens_done)
++            DR["ep_best"], DR["ep_best_gen"] = float("inf"), gens_done
++            print(f"[restart] gen {gens_done}: fixed-slice score stalled -> fresh restart ({len(DR['archive'])} archived)")
+ 
+         layer_drop_config = get_layer_drop_config(population[0])
+         if args.drop_config_dir:
+@@ -936,7 +1063,29 @@ def main():
+                 for line in layer_drop_config:
+                     f.write(line + "\n")
+ 
+-    final_search_time = time.perf_counter() - t_search_start - eval_time
++        if args.time_budget_min is not None and \
++                time.perf_counter() - t_search_start - eval_time - DR["heldout_time"] >= 60 * args.time_budget_min:
++            print(f"Time budget of {args.time_budget_min} min reached after {gens_done} generations.")
++            break
++
++    # ---- DR: final pick = best of (top archived by fixed-slice score + current parent) on the FULL calibration set
++    final_pick_time, from_archive = 0.0, False
++    if args.archive_every > 0 and DR["archive"]:
++        t_f = time.perf_counter()
++        ranked = sorted(DR["archive"], key=lambda c: DR["archive_scores"][str(c)])[: args.final_top]
++        finalists = []
++        for c in ranked + [population[0]]:
++            if c not in finalists:
++                finalists.append(c)
++        fits = [kl_of(c, calibration_data, target_logits) for c in finalists]
++        best = int(np.argmin(fits))
++        from_archive = finalists[best] != population[0]
++        population = [finalists[best]] + population[1:]
++        final_pick_time = time.perf_counter() - t_f
++        print(f"Final pick: {len(finalists)} finalists, chose {'an archived config' if from_archive else 'the parent'}")
++    layer_drop_config = get_layer_drop_config(population[0])
++
++    final_search_time = time.perf_counter() - t_search_start - eval_time - DR["heldout_time"]  # includes final pick
+     # FastEvo fix: evaluate/save the selected configuration. Upstream relied on the parent being the last
+     # candidate loaded during selection, which is not true with the prefix cache (and is stale upstream
+     # whenever the parent changes in the final generation).
+@@ -966,10 +1115,27 @@ def main():
+     log_dict["full_train_ppl"] = full_train_ppl
+     if args.log_wandb:
+         wandb.log(log_dict)
++    dr_final = {
++        "generations_completed": gens_done,
++        "final_pick_time_s": final_pick_time,
++        "final_from_archive": from_archive,
++        "restarts": len(DR["restarts"]),
++        "restart_generations": DR["restarts"],
++        "archive_size": len(DR["archive"]),
++        "progress_check_time_s": DR["progress_time"],
++        "surrogate_time_s": DR["surrogate_time"],
++        "surrogate_mean_spearman_stage1": float(np.nanmean(DR["spearman"])) if DR["spearman"] else None,
++        "heldout_eval_time_s": DR["heldout_time"],
++    }
++    if heldout_data is not None:
++        dr_final["heldout_kl"] = kl_of(population[0], heldout_data, heldout_targets)
++        load_states(model, layers, population[0], args.drop_two_consecutive)
++        print(f"final held-out KL: {dr_final['heldout_kl']:.4f}")
+     write_record(
+         {
+             "event": "final",
+-            "gen": args.generations,
++            **dr_final,
++            "gen": gens_done,
+             "search_time_s": final_search_time,
+             **SEARCH_STATS,
+             **memory_stats(),
+diff --git a/src/dr_surrogate.py b/src/dr_surrogate.py
+new file mode 100644
+index 0000000..2a503b7
+--- /dev/null
++++ b/src/dr_surrogate.py
+@@ -0,0 +1,116 @@
++"""
++Online surrogate pre-screen for EvoPress (FastEvo, Route 1).
++
++Each generation, a larger pool of offspring is generated. The surrogate predicts
++their fitness from the drop configuration alone (no forward pass) and keeps the
++`offspring` most promising for normal (prefix-cached) evaluation. A random
++`explore_frac` of the evaluation slots goes to candidates the surrogate rejected,
++so its mistakes still produce training data and can be measured.
++
++Model
++-----
++Ridge regression on the binary drop mask (one feature per attn / mlp sublayer),
++predicting log-fitness. Every fitness measured during the search is a training
++point. Scores from different selection calls use different random minibatches,
++so each call has its own offset ("this minibatch is harder"). We remove it by
++centering features and targets within each call (a fixed-effects regression):
++the model only learns *relative* differences between configs, which is all a
++ranking needs.
++
++The model is refit from scratch each generation. It has ~64 parameters and at
++most a few thousand rows, so fitting takes milliseconds.
++"""
++
++import math
++import random
++from typing import List, Optional
++
++import numpy as np
++
++
++def config_features(cfg: dict) -> np.ndarray:
++    return np.array([float(x) for x in cfg["attn"]] + [float(x) for x in cfg["mlp"]], dtype=np.float64)
++
++
++def spearman(a, b) -> float:
++    if len(a) < 3:
++        return float("nan")
++    ra = np.argsort(np.argsort(a)).astype(float)
++    rb = np.argsort(np.argsort(b)).astype(float)
++    ra -= ra.mean()
++    rb -= rb.mean()
++    denom = math.sqrt((ra ** 2).sum() * (rb ** 2).sum())
++    return float((ra * rb).sum() / denom) if denom > 0 else float("nan")
++
++
++class OnlineSurrogate:
++    def __init__(self, alpha: float = 1.0, min_samples: int = 64, log_target: bool = True, features_fn=None):
++        self.features_fn = features_fn or config_features
++        self.alpha = alpha
++        self.min_samples = min_samples
++        self.log_target = log_target
++        self.groups = []  # list of (X [n,d], y [n], weight) per selection call
++        self.w: Optional[np.ndarray] = None
++        self.n_samples = 0
++
++    # ----------------------------------------------------------------- data
++    def _target(self, f: float) -> float:
++        # log: KL differences are multiplicative; disabled with --invert_fitness (negative fitness)
++        if self.log_target:
++            return math.log(max(f, 1e-12))
++        return f
++
++    def add_batch(self, candidates: List[dict], fitnesses: List[float], weight: float = 1.0):
++        """One selection call = one group (same minibatch). Groups of size 1 carry no relative information."""
++        if len(candidates) < 2:
++            return
++        X = np.stack([self.features_fn(c) for c in candidates])
++        y = np.array([self._target(f) for f in fitnesses])
++        self.groups.append((X, y, weight))
++        self.n_samples += len(candidates)
++
++    # ---------------------------------------------------------------- model
++    @property
++    def ready(self) -> bool:
++        return self.n_samples >= self.min_samples
++
++    def fit(self):
++        if not self.groups:
++            return
++        Xs, ys, ws = [], [], []
++        for X, y, wt in self.groups:
++            Xs.append(X - X.mean(0, keepdims=True))
++            ys.append(y - y.mean())
++            ws.append(np.full(len(y), wt))
++        X = np.concatenate(Xs)
++        y = np.concatenate(ys)
++        sw = np.sqrt(np.concatenate(ws))[:, None]
++        Xw, yw = X * sw, y * sw[:, 0]
++        d = X.shape[1]
++        self.w = np.linalg.solve(Xw.T @ Xw + self.alpha * np.eye(d), Xw.T @ yw)
++
++    def predict(self, candidates: List[dict]) -> np.ndarray:
++        """Relative predicted (log-)fitness; lower = better. Only differences are meaningful."""
++        X = np.stack([self.features_fn(c) for c in candidates])
++        if self.w is None:
++            return np.zeros(len(candidates))
++        return X @ self.w
++
++    # ------------------------------------------------------------ screening
++    def screen(self, pool: List[dict], k: int, explore_frac: float):
++        """Pick k of pool. Returns (chosen, is_explore flags, predictions for chosen, info)."""
++        if len(pool) <= k or not self.ready:
++            chosen = pool[:k]  # pool is generated in random order: same as no surrogate
++            return chosen, [False] * len(chosen), None, {"active": False}
++
++        preds = self.predict(pool)
++        order = list(np.argsort(preds))
++        n_explore = int(round(explore_frac * k))
++        n_exploit = k - n_explore
++        exploit_ids = order[:n_exploit]
++        rejected = order[n_exploit:]
++        explore_ids = random.sample(rejected, min(n_explore, len(rejected)))
++        ids = list(exploit_ids) + list(explore_ids)
++        chosen = [pool[i] for i in ids]
++        flags = [False] * len(exploit_ids) + [True] * len(explore_ids)
++        return chosen, flags, preds[ids], {"active": True, "pool": len(pool), "rejected": len(pool) - n_exploit}
+-- 
+2.43.0
+

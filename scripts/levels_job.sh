@@ -76,6 +76,9 @@ run)
         # explicit second-order predictor (first order + self-calibrated curvature), independent of the gate's pick
         DGP)  NAME=DGP_pop1_gradsurr_prior;          FLAGS="--surrogate --surrogate_type grad --grad_mode prior --archive_every 0" ;;
         DGPA) NAME=DGPA_pop1_gradsurr_prior_archive; FLAGS="--surrogate --surrogate_type grad --grad_mode prior --archive_every 10" ;;
+        # equal-wall-clock baselines: same flags as A / D, run with a larger FORWARD_BUDGET (scripts/submit_eqtime.sh)
+        AT) NAME=A_pop1_eqtime;         FLAGS="--archive_every 0" ;;
+        DT) NAME=D_pop1_surr_eqtime;    FLAGS="--surrogate --archive_every 0" ;;
         A)  NAME=A_pop1;                FLAGS="--archive_every 0" ;;
         D)  NAME=D_pop1_surr;           FLAGS="--surrogate --archive_every 0" ;;
         DR) NAME=DR_pop1_surr_restart;  FLAGS="--surrogate --archive_every 10 --restart_patience 20" ;;

@@ -36,6 +36,7 @@ rows = [
     ("search time (min)", lambda s: s["search_time_s"] / 60, "{:.1f}"),
     ("held-out KL  (main metric, lower=better)", lambda s: s.get("final_heldout_kl"), "{:.4f}"),
     ("final KL, full calib set", lambda s: s.get("final_full_calib_kl"), "{:.4f}"),
+    ("final FineWeb-Edu ppl", lambda s: s.get("final_ppl_eval_fineweb_edu"), "{:.2f}"),
     ("final WikiText-2 ppl", lambda s: s.get("final_ppl_eval_wikitext2"), "{:.2f}"),
     ("final C4 ppl", lambda s: s.get("final_ppl_eval_c4"), "{:.2f}"),
     ("restarts", lambda s: s.get("restarts"), "{:.1f}"),

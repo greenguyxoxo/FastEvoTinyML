@@ -41,7 +41,7 @@ for a, b in itertools.combinations(variants, 2):
     if len(seeds) < 2:
         continue
     print(f"\n{a} vs {b} ({len(seeds)} paired seeds; negative = {a} better)")
-    for key, name in [("final_heldout_kl", "held-out KL"), ("final_ppl_eval_wikitext2", "WikiText-2"), ("final_ppl_eval_c4", "C4")]:
+    for key, name in [("final_heldout_kl", "held-out KL"), ("final_ppl_eval_fineweb_edu", "FineWeb-Edu"), ("final_ppl_eval_wikitext2", "WikiText-2"), ("final_ppl_eval_c4", "C4")]:
         if any(r[a][s].get(key) is None or r[b][s].get(key) is None for s in seeds):
             continue
         d = [100 * (r[a][s][key] / r[b][s][key] - 1) for s in seeds]
